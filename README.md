@@ -6,7 +6,7 @@ East China Normal University
 Liang Shan\*, Guoqing Wang\*, Wen Wu†, Jingqi Huang, Zhuo Wang, Qingshan Liu, Liang He  
 \* Equal contribution · † Corresponding author
 
-[Motivation](#motivation) · [How it works](#how-it-works) · [Results](#results) · [Citation](#citation) · [Acknowledgments](#acknowledgments)
+[Motivation](#motivation) · [How it works](#how-it-works) · [Installation](#installation) · [Data Preparation](#data-preparation) · [Results](#results) · [Citation](#citation) · [Acknowledgments](#acknowledgments)
 
 ## Motivation
 
@@ -15,7 +15,7 @@ Liang Shan\*, Guoqing Wang\*, Wen Wu†, Jingqi Huang, Zhuo Wang, Qingshan Liu, 
 In this HotpotQA example, the agent has identified Barry Bonds and needs to find the network that aired his reality show. Searching for `Barry Bonds` puts the article about the show, *Bonds on Bonds*, at **rank 16**. Adding the television-show clue brings that same article to **rank 1**.
 
 <p align="center">
-  <img src="assets/example.png" width="660" alt="HotpotQA example. The broad query ranks Bonds on Bonds sixteenth and the more specific query ranks it first. Both receive a final-answer reward of 1.">
+  <a href="assets/example.png"><img src="assets/example.png" width="300" alt="HotpotQA example. The broad query ranks Bonds on Bonds sixteenth and the more specific query ranks it first. Both receive a final-answer reward of 1."></a>
 </p>
 
 With all 16 documents in view, a strong reader can find the answer in either list. **Both queries earn a reward of 1.** With just the first result, the broad query gives the reader a biography, while the specific query gives it the article about the show.
@@ -31,22 +31,40 @@ This is the **broad-retrieval shortcut**. When both answers are correct, the fin
 3. **Assign credit to the query.** Accumulate utility over the remaining search steps and normalize returns across active rollouts at the same step. Add the resulting advantage to the corresponding query tokens. All policy-generated tokens still receive the final-answer advantage.
 4. **Adapt the bandwidth.** After a uniform warm-up, the scheduler samples difficult bandwidths more often. It uses calibrated utility scores for scheduling and raw utilities for query returns.
 
+## Installation
+
+## Data Preparation
+
+The training and evaluation datasets released by
+[Search-R1](https://github.com/PeterGriffinJin/Search-R1)
+are available on
+[Hugging Face](https://huggingface.co/datasets/PeterJinGo/nq_hotpotqa_train).
+
+We also provide a more comprehensive collection of the seven
+benchmarks on [Google Drive](https://drive.google.com/drive/folders/19MbhG0QyiWMdqaTDx5F_kyR-GMzdaRJD),
+organized by dataset and split. Additional train or test sets will be
+released in the same folder as they become available.
+
 ## Results
 
 With 16 visible documents per search and up to five search turns, Q-BIT ranks first on **six of seven benchmarks**. The table reports end-to-end exact match (EM, %). Each benchmark contributes equally to the **52.53** macro-average.
 
-| Method | NQ | HotpotQA | TriviaQA | 2Wiki | MuSiQue | Bamboogle | PopQA | Average |
+<div align="center">
+
+| <sub>Method</sub> | <sub>NQ</sub> | <sub>HotpotQA</sub> | <sub>TriviaQA</sub> | <sub>2Wiki</sub> | <sub>MuSiQue</sub> | <sub>Bamboogle</sub> | <sub>PopQA</sub> | <sub>Average</sub> |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Base (CoT) | 15.14 | 13.77 | 37.10 | 19.00 | 5.82 | 11.20 | 14.60 | 16.66 |
-| CoT+RAG | 39.25 | 27.15 | 60.52 | 24.28 | 9.17 | 14.80 | 45.63 | 31.54 |
-| Search-o1 | 34.57 | 32.11 | 59.42 | 38.32 | 13.66 | 46.40 | 43.27 | 38.25 |
-| Search-R1 | 42.74 | 50.39 | 59.06 | 40.71 | 21.45 | 54.40 | 42.69 | 44.49 |
-| R1-Searcher | 39.85 | 44.68 | 59.88 | 44.83 | 19.51 | 60.00 | 48.43 | 45.31 |
-| TR-GRPO | 44.84 | 47.30 | 62.28 | 39.49 | 16.28 | 47.60 | 46.29 | 43.44 |
-| GiGPO | 46.20 | 43.68 | 64.21 | 46.08 | 19.74 | **64.00** | 43.55 | 46.78 |
-| IGPO | 51.05 | 50.10 | 65.25 | 50.23 | 21.20 | 61.60 | 46.38 | 49.40 |
-| IG-Search | 51.22 | 50.04 | 72.26 | 48.91 | 23.24 | 57.40 | 49.32 | 50.34 |
-| **Q-BIT** | **52.77** | **51.49** | **74.41** | **50.62** | **23.89** | 62.40 | **52.10** | **52.53** |
+| <sub>Base (CoT)</sub> | <sub>15.14</sub> | <sub>13.77</sub> | <sub>37.10</sub> | <sub>19.00</sub> | <sub>5.82</sub> | <sub>11.20</sub> | <sub>14.60</sub> | <sub>16.66</sub> |
+| <sub>CoT+RAG</sub> | <sub>39.25</sub> | <sub>27.15</sub> | <sub>60.52</sub> | <sub>24.28</sub> | <sub>9.17</sub> | <sub>14.80</sub> | <sub>45.63</sub> | <sub>31.54</sub> |
+| <sub>Search-o1</sub> | <sub>34.57</sub> | <sub>32.11</sub> | <sub>59.42</sub> | <sub>38.32</sub> | <sub>13.66</sub> | <sub>46.40</sub> | <sub>43.27</sub> | <sub>38.25</sub> |
+| <sub>Search-R1</sub> | <sub>42.74</sub> | <sub>50.39</sub> | <sub>59.06</sub> | <sub>40.71</sub> | <sub>21.45</sub> | <sub>54.40</sub> | <sub>42.69</sub> | <sub>44.49</sub> |
+| <sub>R1-Searcher</sub> | <sub>39.85</sub> | <sub>44.68</sub> | <sub>59.88</sub> | <sub>44.83</sub> | <sub>19.51</sub> | <sub>60.00</sub> | <sub>48.43</sub> | <sub>45.31</sub> |
+| <sub>TR-GRPO</sub> | <sub>44.84</sub> | <sub>47.30</sub> | <sub>62.28</sub> | <sub>39.49</sub> | <sub>16.28</sub> | <sub>47.60</sub> | <sub>46.29</sub> | <sub>43.44</sub> |
+| <sub>GiGPO</sub> | <sub>46.20</sub> | <sub>43.68</sub> | <sub>64.21</sub> | <sub>46.08</sub> | <sub>19.74</sub> | <sub>**64.00**</sub> | <sub>43.55</sub> | <sub>46.78</sub> |
+| <sub>IGPO</sub> | <sub>51.05</sub> | <sub>50.10</sub> | <sub>65.25</sub> | <sub>50.23</sub> | <sub>21.20</sub> | <sub>61.60</sub> | <sub>46.38</sub> | <sub>49.40</sub> |
+| <sub>IG-Search</sub> | <sub>51.22</sub> | <sub>50.04</sub> | <sub>72.26</sub> | <sub>48.91</sub> | <sub>23.24</sub> | <sub>57.40</sub> | <sub>49.32</sub> | <sub>50.34</sub> |
+| <sub>**Q-BIT**</sub> | <sub>**52.77**</sub> | <sub>**51.49**</sub> | <sub>**74.41**</sub> | <sub>**50.62**</sub> | <sub>**23.89**</sub> | <sub>62.40</sub> | <sub>**52.10**</sub> | <sub>**52.53**</sub> |
+
+</div>
 
 ## Citation
 
