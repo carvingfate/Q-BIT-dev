@@ -1,0 +1,205 @@
+--- a/search_r1/search/retrieval_server.py
++++ b/search_r1/search/retrieval_server.py
+@@ -1,2 +1,4 @@
++# Modified by the Q-BIT contributors from Search-R1 for per-GPU FAISS resources,
++# chunked single-GPU loading, score-optional responses and loopback serving.
+ import json
+ import os
+@@ -95,5 +97,5 @@
+                                 return_tensors="pt"
+                                 )
+-        inputs = {k: v.cuda() for k, v in inputs.items()}
++        inputs = {k: v.to(self.model.device) for k, v in inputs.items()}
+ 
+         if "T5" in type(self.model).__name__:
+@@ -206,12 +208,87 @@
+ 
+ class DenseRetriever(BaseRetriever):
++    @staticmethod
++    def _stream_index_to_single_gpu(cpu_index, gpu_res, device_id, add_batch_size):
++        """Copy a Flat index to one device without staging all FP32 vectors there."""
++        if add_batch_size < 1:
++            raise ValueError("faiss_add_batch_size must be positive")
++        if not isinstance(cpu_index, faiss.IndexFlat) or cpu_index.ntotal == 0:
++            raise ValueError("Chunked loading requires a non-empty Flat index")
++        if cpu_index.metric_type == faiss.METRIC_INNER_PRODUCT:
++            flat_type = faiss.GpuIndexFlatIP
++        elif cpu_index.metric_type == faiss.METRIC_L2:
++            flat_type = faiss.GpuIndexFlatL2
++        else:
++            raise ValueError("Chunked loading supports inner product and L2 only")
++
++        total = int(cpu_index.ntotal)
++        payload = total * int(cpu_index.d) * 2
++        free, _ = torch.cuda.mem_get_info(device_id)
++        if payload > free:
++            raise MemoryError(
++                f"The FP16 vectors alone need {payload / 2**30:.2f} GiB, "
++                f"but GPU {device_id} has {free / 2**30:.2f} GiB free. "
++                "Use more GPUs or a smaller index."
++            )
++
++        cfg = faiss.GpuIndexFlatConfig()
++        cfg.device = device_id
++        cfg.useFloat16 = True
++        # A single growing GPU buffer can require old and new allocations at once.
++        # Fill each block once. Sequential searches share a single GPU resource.
++        # Successive IDs preserve the original row numbers used by the corpus.
++        index = faiss.IndexShards(cpu_index.d, False, True)
++        for start in tqdm(range(0, total, add_batch_size), desc="Load Flat index"):
++            size = min(add_batch_size, total - start)
++            vectors = np.ascontiguousarray(cpu_index.reconstruct_n(start, size), dtype=np.float32)
++            block = flat_type(gpu_res, cpu_index.d, cfg)
++            block.add(vectors)
++            index.add_shard(block)
++            del vectors
++        if index.ntotal != total:
++            raise RuntimeError("Incomplete single-GPU index transfer")
++        return index
++
+     def __init__(self, config):
+         super().__init__(config)
+         self.index = faiss.read_index(self.index_path)
+         if config.faiss_gpu:
+-            co = faiss.GpuMultipleClonerOptions()
+-            co.useFloat16 = True
+-            co.shard = True
+-            self.index = faiss.index_cpu_to_all_gpus(self.index, co=co)
++            visible = faiss.get_num_gpus()
++            selected = os.getenv("FAISS_GPU_IDS", "").strip()
++            gpu_ids = ([int(x.strip()) for x in selected.split(",")]
++                       if selected else list(range(visible)))
++            if (not gpu_ids or len(set(gpu_ids)) != len(gpu_ids)
++                    or any(i < 0 or i >= visible for i in gpu_ids)):
++                raise ValueError("FAISS_GPU_IDS must select distinct, visible GPU IDs")
++            temp_mem_mb = int(os.getenv("FAISS_TEMP_MEM_MB", "256"))
++            if temp_mem_mb < 0:
++                raise ValueError("FAISS_TEMP_MEM_MB must be nonnegative")
++
++            if gpu_ids[0] != 0:
++                torch.cuda.set_device(gpu_ids[0])
++            self.gpu_resources = []
++            for _ in gpu_ids:
++                res = faiss.StandardGpuResources()
++                res.setTempMemory(temp_mem_mb * 1024 * 1024)
++                self.gpu_resources.append(res)
++
++            if len(gpu_ids) == 1 and isinstance(self.index, faiss.IndexFlat):
++                self.index = self._stream_index_to_single_gpu(
++                    self.index, self.gpu_resources[0], gpu_ids[0],
++                    getattr(config, "faiss_add_batch_size", 200_000),
++                )
++            else:
++                co = faiss.GpuMultipleClonerOptions()
++                co.useFloat16 = True
++                co.shard = len(gpu_ids) > 1
++                try:
++                    self.index = faiss.index_cpu_to_gpu_multiple_py(
++                        self.gpu_resources, self.index, co=co, gpus=gpu_ids,
++                    )
++                except RuntimeError as exc:
++                    warnings.warn(f"FAISS GPU init failed, using the CPU index: {exc}")
++                    self.gpu_resources.clear()
++            if self.gpu_resources:
++                print(f"FAISS GPU enabled on devices: {gpu_ids}, temp_mem_mb={temp_mem_mb}")
+ 
+         self.corpus = load_corpus(self.corpus_path)
+@@ -300,5 +377,6 @@
+         retrieval_query_max_length: int = 256,
+         retrieval_use_fp16: bool = False,
+-        retrieval_batch_size: int = 128
++        retrieval_batch_size: int = 128,
++        faiss_add_batch_size: int = 200_000,
+     ):
+         self.retrieval_method = retrieval_method
+@@ -314,4 +392,5 @@
+         self.retrieval_use_fp16 = retrieval_use_fp16
+         self.retrieval_batch_size = retrieval_batch_size
++        self.faiss_add_batch_size = faiss_add_batch_size
+ 
+ 
+@@ -338,10 +417,15 @@
+         request.topk = config.retrieval_topk  # fallback to default
+ 
+-    # Perform batch retrieval
+-    results, scores = retriever.batch_search(
++    # Perform batch retrieval. Only unpack scores when requested.
++    search_output = retriever.batch_search(
+         query_list=request.queries,
+         num=request.topk,
+         return_score=request.return_scores
+     )
++    if request.return_scores:
++        results, scores = search_output
++    else:
++        results = search_output
++        scores = None
+     
+     # Format response
+@@ -367,6 +451,12 @@
+     parser.add_argument("--retriever_name", type=str, default="e5", help="Name of the retriever model.")
+     parser.add_argument("--retriever_model", type=str, default="intfloat/e5-base-v2", help="Path of the retriever model.")
++    parser.add_argument("--host", type=str, default="127.0.0.1", help="Service host for uvicorn.")
++    parser.add_argument("--port", type=int, default=8000, help="Service port for uvicorn.")
+     parser.add_argument('--faiss_gpu', action='store_true', help='Use GPU for computation')
+ 
++    parser.add_argument(
++        "--faiss_add_batch_size", type=int, default=200_000,
++        help="Number of vectors per GPU block when loading a single-GPU Flat index.",
++    )
+     args = parser.parse_args()
+     
+@@ -379,4 +469,5 @@
+         retrieval_topk=args.topk,
+         faiss_gpu=args.faiss_gpu,
++        faiss_add_batch_size=args.faiss_add_batch_size,
+         retrieval_model_path=args.retriever_model,
+         retrieval_pooling_method="mean",
+@@ -389,4 +480,4 @@
+     retriever = get_retriever(config)
+     
+-    # 3) Launch the server. By default, it listens on http://127.0.0.1:8000
+-    uvicorn.run(app, host="0.0.0.0", port=8000)
++    # 3) Launch the server with configurable host/port.
++    uvicorn.run(app, host=args.host, port=args.port)
+--- a/retrieval_launch.sh
++++ b/retrieval_launch.sh
+@@ -1,13 +1,27 @@
++#!/usr/bin/env bash
++# Modified by the Q-BIT contributors from Search-R1's retrieval_launch.sh.
++set -euo pipefail
++cd "$(dirname "$0")"
+ 
+-file_path=/the/path/you/save/corpus
+-index_file=$file_path/e5_Flat.index
+-corpus_file=$file_path/wiki-18.jsonl
+-retriever_name=e5
+-retriever_path=intfloat/e5-base-v2
++data_dir="${RETRIEVER_DATA_DIR:-$PWD/savepath}"
++index="$data_dir/e5_Flat.index"
++corpus="$data_dir/wiki-18.jsonl"
++for file in "$index" "$corpus"; do
++    [[ -s "$file" ]] || { echo "Missing retrieval asset: $file" >&2; exit 1; }
++done
+ 
+-python search_r1/search/retrieval_server.py --index_path $index_file \
+-                                            --corpus_path $corpus_file \
+-                                            --topk 3 \
+-                                            --retriever_name $retriever_name \
+-                                            --retriever_model $retriever_path \
+-                                            --faiss_gpu
++export CUDA_DEVICE_ORDER="${CUDA_DEVICE_ORDER:-PCI_BUS_ID}"
++export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES-0,1}"
++# FAISS uses all visible devices unless FAISS_GPU_IDS selects a subset.
++export FAISS_TEMP_MEM_MB="${FAISS_TEMP_MEM_MB:-256}"
++
++exec python -u search_r1/search/retrieval_server.py \
++    --index_path "$index" \
++    --corpus_path "$corpus" \
++    --retriever_name e5 \
++    --retriever_model "${RETRIEVER_MODEL:-intfloat/e5-base-v2}" \
++    --topk 3 \
++    --host 127.0.0.1 \
++    --port "${RETRIEVER_PORT:-28001}" \
++    --faiss_add_batch_size "${FAISS_ADD_BATCH_SIZE:-200000}" \
++    --faiss_gpu

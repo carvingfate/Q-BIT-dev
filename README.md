@@ -1,12 +1,13 @@
 # Q-BIT
 
+**English** | [简体中文](./README.zh-CN.md)
+
 **Q-BIT: Breaking the Broad-Retrieval Shortcut in Search-Agent Reinforcement Learning via Observation Bottlenecks**  
 East China Normal University
 
-Liang Shan\*, Guoqing Wang\*, Wen Wu†, Jingqi Huang, Zhuo Wang, Qingshan Liu, Liang He  
-\* Equal contribution · † Corresponding author
+Liang Shan\*, Guoqing Wang\*, Wen Wu<sup>✉︎</sup>, Jingqi Huang, Zhuo Wang, Qingshan Liu, Liang He
 
-[Motivation](#motivation) · [How it works](#how-it-works) · [Installation](#installation) · [Data Preparation](#data-preparation) · [Results](#results) · [Citation](#citation) · [Acknowledgments](#acknowledgments)
+[Motivation](#motivation) · [How it works](#how-it-works) · [Installation](#installation) · [Results](#results) · [Citation](#citation) · [Acknowledgments](#acknowledgments)
 
 ## Motivation
 
@@ -15,7 +16,7 @@ Liang Shan\*, Guoqing Wang\*, Wen Wu†, Jingqi Huang, Zhuo Wang, Qingshan Liu, 
 In this HotpotQA example, the agent has identified Barry Bonds and needs to find the network that aired his reality show. Searching for `Barry Bonds` puts the article about the show, *Bonds on Bonds*, at **rank 16**. Adding the television-show clue brings that same article to **rank 1**.
 
 <p align="center">
-  <a href="assets/example.png"><img src="assets/example.png" width="300" alt="HotpotQA example. The broad query ranks Bonds on Bonds sixteenth and the more specific query ranks it first. Both receive a final-answer reward of 1."></a>
+  <a href="assets/example.png"><img src="assets/example.png" width="400" alt="HotpotQA example. The broad query ranks Bonds on Bonds sixteenth and the more specific query ranks it first. Both receive a final-answer reward of 1."></a>
 </p>
 
 With all 16 documents in view, a strong reader can find the answer in either list. **Both queries earn a reward of 1.** With just the first result, the broad query gives the reader a biography, while the specific query gives it the article about the show.
@@ -33,7 +34,9 @@ This is the **broad-retrieval shortcut**. When both answers are correct, the fin
 
 ## Installation
 
-## Data Preparation
+[1. Datasets](#1-datasets) · [2. Retrieval environment](#2-retrieval-environment) · [3. Training environment](#3-training-environment)
+
+### 1. Datasets
 
 The training and evaluation datasets released by
 [Search-R1](https://github.com/PeterGriffinJin/Search-R1)
@@ -44,6 +47,173 @@ We also provide a more comprehensive collection of the seven
 benchmarks on [Google Drive](https://drive.google.com/drive/folders/19MbhG0QyiWMdqaTDx5F_kyR-GMzdaRJD),
 organized by dataset and split. Additional train or test sets will be
 released in the same folder as they become available.
+
+### 2. Retrieval environment
+
+Our retriever builds on [Search-R1](https://github.com/PeterGriffinJin/Search-R1). If you plan to run retrieval without GPU acceleration or do not need a dedicated retrieval host, follow the [original Search-R1 retrieval guide](https://github.com/PeterGriffinJin/Search-R1/blob/main/docs/retriever.md). You can skip the patch below.
+
+**When should you use the patch?** We designed it for resource-constrained training setups where both conditions apply.
+
+1. You want to reserve training GPU memory for the policy model by moving the index and encoder off those GPUs.
+2. You have a spare, less powerful machine with enough VRAM and host RAM to run retrieval separately.
+
+[One A100 40GB](#one-a100-40gb) · [Two GPUs](#two-gpus) · [SSH tunnel](#connect-from-the-training-host)
+
+The retrieval host runs the E5 encoder and FAISS index. The training host connects over SSH and keeps the usual endpoint at `http://127.0.0.1:8000/retrieve`. We served the full 21-million-passage index on **two RTX 4090s**. Startup peaked at **16.28 GiB and 15.75 GiB of VRAM** on the two GPUs and **61.26 GiB of host RAM**. Allow extra memory for the OS and other processes.
+
+#### Install dependencies on the retrieval host
+
+Following [Search-R1's setup](https://github.com/PeterGriffinJin/Search-R1#retriever-environment-optional), create a separate Conda environment for retrieval. We tested on Linux with Python 3.10.19 and CUDA 12.1. The commands pin NumPy and MKL to the versions used in our tests. Pyserini is optional for dense retrieval.
+
+```bash
+conda create -n retriever python=3.10 -y
+conda activate retriever
+conda install -c pytorch -c nvidia -y \
+  pytorch=2.4.0 torchvision=0.19.0 torchaudio=2.4.0 pytorch-cuda=12.1 \
+  faiss-gpu=1.8.0 numpy=1.26.4 mkl=2023.1.0
+python -m pip install transformers==5.5.3 datasets==4.8.4 huggingface_hub==1.10.1 \
+  fastapi==0.135.3 uvicorn==0.44.0 pydantic==2.12.5 requests==2.33.1
+# Optional for BM25 only
+# python -m pip install pyserini==1.2.0
+```
+
+#### Deploy the remote dense retriever
+
+**Apply the patch.** From the Q-BIT root on the retrieval host, clone Search-R1 and check out the tested revision.
+
+```bash
+export QBIT_ROOT="$PWD"
+git clone https://github.com/PeterGriffinJin/Search-R1.git "$HOME/Search-R1-qbit"
+cd "$HOME/Search-R1-qbit"
+git checkout --detach 598e61bd1d36895726d28a8d06b3a15bed19f5d3
+git apply --check "$QBIT_ROOT/retriever/search-r1.patch"
+git apply "$QBIT_ROOT/retriever/search-r1.patch"
+```
+
+[Search-R1's original implementation](https://github.com/PeterGriffinJin/Search-R1/blob/598e61bd1d36895726d28a8d06b3a15bed19f5d3/search_r1/search/retrieval_server.py#L210-L215) already shards the index and stores GPU vectors in FP16. Our [patch](retriever/search-r1.patch) lets you select the GPUs and set the FAISS temporary memory reservation on each device before loading the shards. It also makes the server address and port configurable. The launcher binds to loopback by default.
+
+**Prepare the index and corpus.** If you already have the [E5 Flat index](https://huggingface.co/datasets/PeterJinGo/wiki-18-e5-index) and [Wikipedia corpus](https://huggingface.co/datasets/PeterJinGo/wiki-18-corpus), point `RETRIEVER_DATA_DIR` at their directory and skip this block. For a fresh download, use an empty directory with space for the parts, the joined index, the corpus and the dataset cache.
+
+```bash
+export RETRIEVER_DATA_DIR="$PWD/savepath"
+mkdir -p "$RETRIEVER_DATA_DIR"
+python scripts/download.py --save_path "$RETRIEVER_DATA_DIR"
+cat "$RETRIEVER_DATA_DIR/part_aa" "$RETRIEVER_DATA_DIR/part_ab" > "$RETRIEVER_DATA_DIR/e5_Flat.index"
+gzip -dc "$RETRIEVER_DATA_DIR/wiki-18.jsonl.gz" > "$RETRIEVER_DATA_DIR/wiki-18.jsonl"
+```
+
+In the patched Search-R1 checkout, choose one of the configurations below. The IDs in `FAISS_GPU_IDS` are relative to `CUDA_VISIBLE_DEVICES`. To load the encoder from disk, set `RETRIEVER_MODEL` to a local copy of [intfloat/e5-base-v2](https://huggingface.co/intfloat/e5-base-v2).
+
+#### One A100 40GB
+
+**Why does a 40 GB A100 run out of memory during loading even though it can hold all the vectors?**
+
+When the original Search-R1 retriever loads the full E5 Flat index on one 40 GB A100, the [**FAISS 1.8.0 single-GPU loader**](https://github.com/facebookresearch/faiss/blob/v1.8.0/faiss/gpu/GpuCloner.cpp#L403-L422) requests **60.13 GiB** in one allocation for all FP32 vectors before converting them to FP16. This allocation exceeds the GPU's capacity and triggers an out-of-memory (OOM) error.
+
+The index contains 21,015,324 vectors of dimension 768. Each element takes 4 bytes in FP32 and 2 bytes in FP16.
+
+- FP32 vectors during loading take `21,015,324 × 768 × 4 ÷ 2³⁰` ≈ **60.13 GiB**.
+- FP16 vectors after conversion take `21,015,324 × 768 × 2 ÷ 2³⁰` ≈ **30.06 GiB**.
+
+**All FP16 vectors fit on a single 40 GB A100.** To avoid staging the entire FP32 input on the GPU, the patch reads 200,000 vectors at a time by default, converts each block to FP16 and stores the blocks in corpus order. FAISS searches them sequentially on the same GPU and merges their top-k results while preserving global document IDs.
+
+```bash
+conda activate retriever
+export FAISS_GPU_IDS=0
+export FAISS_ADD_BATCH_SIZE=200000
+export FAISS_TEMP_MEM_MB=256
+export RETRIEVER_PORT=28001
+bash retrieval_launch.sh
+```
+
+On a managed cluster, keep the scheduler’s `CUDA_VISIBLE_DEVICES` setting. Here `0` selects the first visible GPU. `FAISS_ADD_BATCH_SIZE` sets the number of vectors per load operation, independently of the query batch size. Smaller blocks reduce the size of each transfer, but the final index still occupies the same amount of vector storage.
+
+These estimates cover vector storage alone. Allow additional GPU memory for the encoder, index metadata and search workspace. The host still loads the full CPU index. We tested all vectors in two separate passes on one RTX 4090. We have yet to measure peak VRAM for the full service on a single 40 GB A100.
+
+#### Two GPUs
+
+Selecting two GPUs keeps the FAISS multi-GPU sharding path. The example below is for a dedicated two-GPU host. If the scheduler already assigned two GPUs, keep its `CUDA_VISIBLE_DEVICES` value.
+
+```bash
+conda activate retriever
+export CUDA_VISIBLE_DEVICES=0,1
+export FAISS_GPU_IDS=0,1
+export FAISS_TEMP_MEM_MB=256
+export RETRIEVER_PORT=28001
+bash retrieval_launch.sh
+```
+
+#### Connect from the training host
+
+Open a separate terminal on the **training host** and replace `user@retrieval-host` with your SSH destination. This forwards local port `8000` to port `28001` on the retrieval host. Keep the tunnel open during training.
+
+```bash
+ssh -N -T -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 \
+  -L 127.0.0.1:8000:127.0.0.1:28001 user@retrieval-host
+```
+
+The following request uses [Search-R1's API format](https://github.com/PeterGriffinJin/Search-R1/blob/598e61bd1d36895726d28a8d06b3a15bed19f5d3/search_r1/llm_agent/generation.py#L450-L470).
+
+```bash
+curl -fsS http://127.0.0.1:8000/retrieve \
+  -H 'Content-Type: application/json' \
+  -d '{"queries":["Who wrote Pride and Prejudice?"],"topk":3,"return_scores":true}'
+```
+
+The `result` array contains one group of ranked documents per input query, in query order. Read the title and passage from `document.contents` and the retrieval score from `score`.
+
+#### Memory use and retrieval speed
+
+Taking [Search-R1's retrieval settings](https://github.com/PeterGriffinJin/Search-R1/blob/598e61bd1d36895726d28a8d06b3a15bed19f5d3/train_grpo.sh#L80-L81) as an example, we requested three documents and their scores per query (`topk=3`, `return_scores=true`). The [QA results](#results) below use a separate evaluation protocol with 16 visible documents per search.
+
+We tested on two 24 GB RTX 4090s. The FAISS Flat index holds 21,015,324 vectors of dimension 768 in FP16 shards across both GPUs. GPU 0 also runs the E5 encoder in FP16. With the model and processed corpus cached, the patched service took **79.15 seconds** from launch to API readiness. At startup, it loads the 60.13 GiB index into host RAM before copying the shards to the GPUs.
+
+**Memory figures cover only the retrieval server process.** We sampled per-process VRAM and resident host memory (RSS) approximately every 20 ms. Idle rows show 10-second medians. Other rows show observed peaks per column, including warm-up requests.
+
+| Phase | GPU 0 (MiB) | GPU 1 (MiB) | Host RAM (GiB) |
+| --- | ---: | ---: | ---: |
+| Startup | 16,666 | 16,126 | 61.26 |
+| Idle before first search | 16,666 | 16,088 | 2.65 |
+| 1 query per request | 16,682 | 16,090 | 3.02 |
+| 64 queries per request | 16,678 | 16,218 | 3.12 |
+| 512 queries per request | 18,598 | 18,138 | 3.13 |
+| Idle after search | 16,550 | 16,090 | 3.13 |
+
+**Dual-GPU startup memory.** [FAISS 1.8.0](https://github.com/facebookresearch/faiss/blob/v1.8.0/faiss/gpu/StandardGpuResources.cpp#L50-L57) reserves [1,536 MiB of temporary workspace](https://github.com/facebookresearch/faiss/blob/v1.8.0/faiss/gpu/StandardGpuResources.cpp#L175-L202) by default on GPUs with more than 8 GiB of VRAM. Search-R1 inherits this value from [FAISS's multi-GPU helper](https://github.com/facebookresearch/faiss/blob/v1.8.0/faiss/python/gpu_wrappers.py#L36-L55). The upstream retriever ran successfully on both RTX 4090s. Reducing the reservation to 256 MiB lowered peak startup VRAM by **1.25 GiB per GPU**.
+
+| Same full index | GPU 0 startup peak | GPU 1 startup peak |
+| --- | ---: | ---: |
+| Search-R1 with upstream retrieval logic | 17,946 MiB | 17,406 MiB |
+| Q-BIT patch (`FAISS_TEMP_MEM_MB=256`) | 16,666 MiB | 16,126 MiB |
+
+**Retrieval speed.** A single client issued one request at a time. Local measurements use loopback on the retrieval host. SSH measurements include network transfer from a separate client. Mean request latency includes query encoding, search, passage lookup, transfer and JSON decoding. Throughput counts individual queries per second.
+
+| Queries per request | Local latency | Local queries/s | SSH latency | SSH queries/s |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 50.14 ms | 19.95 | 63.15 ms | 15.84 |
+| 64 | 77.38 ms | 827.10 | 108.17 ms | 591.66 |
+| 512 | 350.74 ms | 1,459.75 | 427.57 ms | 1,197.46 |
+
+<details>
+<summary>Repeat the retrieval benchmark</summary>
+
+Run the [benchmark client](retriever/benchmark.py) from the Q-BIT root with Python and `requests`. Use port `8000` through the tunnel or change it to `28001` on the retrieval host.
+
+```bash
+URL=http://127.0.0.1:8000/retrieve
+python retriever/benchmark.py --url "$URL" --batches 1 64 --warmup 5 --requests 64
+python retriever/benchmark.py --url "$URL" --batches 512 --warmup 3 --requests 24
+```
+
+The client cycles through 64 fixed English questions. Each 512-query request repeats the set eight times. Results depend on the network, query lengths and cache state.
+
+</details>
+
+### 3. Training environment
+
+Use a separate environment on the training host. We initialize the policy with Qwen3-4B-Base and use a frozen copy of the same model as the default query evaluator. With remote retrieval, the training host fetches documents over HTTP and keeps the index off the training GPUs.
+
+For example, in [Search-R1's training script](https://github.com/PeterGriffinJin/Search-R1/blob/598e61bd1d36895726d28a8d06b3a15bed19f5d3/train_grpo.sh#L80-L81), set `retriever.url` to `http://127.0.0.1:8000/retrieve` and choose the number of documents per query with `retriever.topk`.
 
 ## Results
 
