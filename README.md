@@ -7,7 +7,7 @@ East China Normal University
 
 Liang Shan\*, Guoqing Wang\*, Wen Wu<sup>✉︎</sup>, Jingqi Huang, Zhuo Wang, Qingshan Liu, Liang He
 
-[Motivation](#motivation) · [How it works](#how-it-works) · [Installation](#installation) · [Results](#results) · [Citation](#citation) · [Acknowledgments](#acknowledgments)
+[Motivation](#motivation) · [How it works](#how-it-works) · [Features](#features) · [Installation](#installation) · [Results](#results) · [Citation](#citation) · [Acknowledgments](#acknowledgments)
 
 ## Motivation
 
@@ -31,6 +31,30 @@ This is the **broad-retrieval shortcut**. When both answers are correct, the fin
 2. **Measure the value of the evidence.** A frozen evaluator scores the gold answer twice. The first context contains the retrieved documents in their assigned slots. The second replaces those documents with matched fillers. The difference in mean log-likelihood gives the query utility.
 3. **Assign credit to the query.** Accumulate utility over the remaining search steps and normalize returns across active rollouts at the same step. Add the resulting advantage to the corresponding query tokens. All policy-generated tokens still receive the final-answer advantage.
 4. **Adapt the bandwidth.** After a uniform warm-up, the scheduler samples difficult bandwidths more often. It uses calibrated utility scores for scheduling and raw utilities for query returns.
+
+## Features
+
+- **Remote dense retrieval over SSH.** Run the E5 encoder and FAISS index on a separate machine to free up GPU memory for policy training. The training host uses the same HTTP endpoint as Search-R1.
+
+  **Chunked loading on [one A100 40GB](#one-a100-40gb).** Our [retriever patch](retriever/search-r1.patch) loads the E5 Flat index in blocks of 200,000 vectors by default. Converting each block to FP16 as it loads avoids a single **60.13 GiB** allocation at startup. The full set of FP16 vectors occupies about **30.06 GiB**.
+
+  **Benchmarks on [two RTX 4090s](#two-gpus).** We served the full Wikipedia 2018 E5 Flat index of **21,015,324 passages**. Over SSH, single-query requests averaged **63.15 ms** and batches of 64 reached **592 queries/s**. Both measurements include network transfer.
+
+  Reducing the FAISS temporary memory reservation lowered peak startup VRAM by **1.25 GiB per GPU**. GPU 0 and GPU 1 peaked at **16.28 GiB and 15.75 GiB** during startup and used **16.16 GiB and 15.71 GiB** at idle after warm-up. See the [setup guide](#2-retrieval-environment) and [benchmark results](#memory-use-and-retrieval-speed).
+
+- **Bug fixes.** We fixed the WebShop indexing bug described in [**verl-agent #252**](https://github.com/langfengQ/verl-agent/issues/252) in our implementation. After `setup.sh -d all` downloaded the full dataset, the index builder still used the default 1,000-item sample. We also fixed several smaller bugs, including a Search-R1 retrieval issue that caused the server to unpack scores even when `return_scores=false`.
+
+- **Qwen3.5 support.** The training script in the official [**Search-R1**](https://github.com/PeterGriffinJin/Search-R1/blob/598e61bd1d36895726d28a8d06b3a15bed19f5d3/train_grpo.sh) repository lists Qwen models through Qwen2.5. We extended it to support Qwen3.5.
+
+- **Efficient multi-node, multi-GPU training on bandwidth-limited clusters.** Some university clusters rely on conventional Ethernet for inter-node communication. We developed compatibility and distributed training optimizations for Search-R1, verl-agent, and similar frameworks. When memory permits, each GPU holds a full copy of the policy weights and runs rollouts independently, reducing communication during generation. Replicas still synchronize gradients during training updates. In extreme cases where communication dominates training time, we estimate a potential speedup of **nearly 10×**.
+
+### AI assistance
+
+We began these experiments in early 2026, when AI tools had limited ability to troubleshoot training infrastructure. Our team handled most setup and debugging manually. We used AI tools at three stages.
+
+- **Environment compatibility and troubleshooting.** Cursor (Auto mode), ChatGPT (GPT-5.2, free tier) and DeepSeek (DeepSeek-V3.2) helped us resolve environment issues.
+- **Code and data anonymization.** We used Codex (GPT-5.5) to help anonymize the code and data.
+- **Repository maintenance.** We used Codex (GPT-6 Sol/Astra) for this round of repository updates and maintenance.
 
 ## Installation
 
@@ -59,7 +83,7 @@ Our retriever builds on [Search-R1](https://github.com/PeterGriffinJin/Search-R1
 
 [One A100 40GB](#one-a100-40gb) · [Two GPUs](#two-gpus) · [SSH tunnel](#connect-from-the-training-host)
 
-The retrieval host runs the E5 encoder and FAISS index. The training host connects over SSH and keeps the usual endpoint at `http://127.0.0.1:8000/retrieve`. We served the full 21-million-passage index on **two RTX 4090s**. Startup peaked at **16.28 GiB and 15.75 GiB of VRAM** on the two GPUs and **61.26 GiB of host RAM**. Allow extra memory for the OS and other processes.
+Check the retrieval host's RAM capacity as well. The server process used up to **61.26 GiB of host RAM** while loading the full index. Leave additional space for the OS and other processes.
 
 #### Install dependencies on the retrieval host
 
@@ -211,9 +235,11 @@ The client cycles through 64 fixed English questions. Each 512-query request rep
 
 ### 3. Training environment
 
-Use a separate environment on the training host. We initialize the policy with Qwen3-4B-Base and use a frozen copy of the same model as the default query evaluator. With remote retrieval, the training host fetches documents over HTTP and keeps the index off the training GPUs.
+#### 1. Set the retriever URL
 
 For example, in [Search-R1's training script](https://github.com/PeterGriffinJin/Search-R1/blob/598e61bd1d36895726d28a8d06b3a15bed19f5d3/train_grpo.sh#L80-L81), set `retriever.url` to `http://127.0.0.1:8000/retrieve` and choose the number of documents per query with `retriever.topk`.
+
+#### 2. Create the training environment
 
 ## Results
 
