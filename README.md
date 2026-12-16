@@ -44,17 +44,9 @@ This is the **broad-retrieval shortcut**. When both answers are correct, the fin
 
 - **Bug fixes.** We fixed the WebShop indexing bug described in [**verl-agent #252**](https://github.com/langfengQ/verl-agent/issues/252) in our implementation. After `setup.sh -d all` downloaded the full dataset, the index builder still used the default 1,000-item sample. We also fixed several smaller bugs, including a Search-R1 retrieval issue that caused the server to unpack scores even when `return_scores=false`.
 
-- **Qwen3.5 support.** The training script in the official [**Search-R1**](https://github.com/PeterGriffinJin/Search-R1/blob/598e61bd1d36895726d28a8d06b3a15bed19f5d3/train_grpo.sh) repository lists Qwen models through Qwen2.5. We extended it to support Qwen3.5.
+- **Qwen3 and Qwen3.5 support.** The official [**Search-R1**](https://github.com/PeterGriffinJin/Search-R1/blob/598e61bd1d36895726d28a8d06b3a15bed19f5d3/train_grpo.sh) training script lists Qwen models through Qwen2.5. We extended it to support both Qwen3 and Qwen3.5.
 
 - **Efficient multi-node, multi-GPU training on bandwidth-limited clusters.** Some university clusters rely on conventional Ethernet for inter-node communication. We developed compatibility and distributed training optimizations for Search-R1, verl-agent, and similar frameworks. When memory permits, each GPU holds a full copy of the policy weights and runs rollouts independently, reducing communication during generation. Replicas still synchronize gradients during training updates. In extreme cases where communication dominates training time, we estimate a potential speedup of **nearly 10×**.
-
-### AI assistance
-
-We began these experiments in early 2026, when AI tools had limited ability to troubleshoot training infrastructure. Our team handled most setup and debugging manually. We used AI tools at three stages.
-
-- **Environment compatibility and troubleshooting.** Cursor (Auto mode), ChatGPT (GPT-5.2, free tier) and DeepSeek (DeepSeek-V3.2) helped us resolve environment issues.
-- **Code and data anonymization.** We used Codex (GPT-5.5) to help anonymize the code and data.
-- **Repository maintenance.** We used Codex (GPT-6 Sol/Astra) for this round of repository updates and maintenance.
 
 ## Installation
 
@@ -218,21 +210,6 @@ We tested on two 24 GB RTX 4090s. The FAISS Flat index holds 21,015,324 vectors 
 | 64 | 77.38 ms | 827.10 | 108.17 ms | 591.66 |
 | 512 | 350.74 ms | 1,459.75 | 427.57 ms | 1,197.46 |
 
-<details>
-<summary>Repeat the retrieval benchmark</summary>
-
-Run the [benchmark client](retriever/benchmark.py) from the Q-BIT root with Python and `requests`. Use port `8000` through the tunnel or change it to `28001` on the retrieval host.
-
-```bash
-URL=http://127.0.0.1:8000/retrieve
-python retriever/benchmark.py --url "$URL" --batches 1 64 --warmup 5 --requests 64
-python retriever/benchmark.py --url "$URL" --batches 512 --warmup 3 --requests 24
-```
-
-The client cycles through 64 fixed English questions. Each 512-query request repeats the set eight times. Results depend on the network, query lengths and cache state.
-
-</details>
-
 ### 3. Training environment
 
 #### 1. Set the retriever URL
@@ -240,6 +217,149 @@ The client cycles through 64 fixed English questions. Each 512-query request rep
 For example, in [Search-R1's training script](https://github.com/PeterGriffinJin/Search-R1/blob/598e61bd1d36895726d28a8d06b3a15bed19f5d3/train_grpo.sh#L80-L81), set `retriever.url` to `http://127.0.0.1:8000/retrieve` and choose the number of documents per query with `retriever.topk`.
 
 #### 2. Create the training environment
+
+#### 3. Schedule training with Slurm (optional)
+
+<details>
+<summary><strong>Slurm job examples</strong></summary>
+
+See the [single-node](slurm/single-node.slurm) and [multi-node](slurm/multi-node.slurm) Slurm scripts.
+
+**Job status and logs**
+
+```bash
+squeue -u "$USER"
+sacct -j "$JOB_ID" --format=JobID,State,ExitCode,Elapsed
+tail -F "slurm-${JOB_ID}.out" "slurm-${JOB_ID}.err"
+```
+
+For Search-R1 or Q-BIT, replace the command under `# 5. Training`. If you use SSH forwarding, [test the retriever](#connect-from-the-training-host) on each node that sends queries.
+
+</details>
+
+<details>
+<summary><strong>20 Lessons from Our Cluster Training Runs</strong></summary>
+
+| Item | Configuration |
+| --- | --- |
+| System | CentOS Linux 7.9.2009, x86_64, Linux 3.10.0-1160.119.1.el7, glibc 2.17 |
+| System defaults | GCC 4.8.5, Python 2.7.5 |
+
+**1.** Run `source ~/.bashrc` to refresh your environment after installation.
+
+**2.** If a copied script fails, **retype suspicious spaces** and check for Windows line endings or spaces after a trailing backslash.
+
+**3.** If **GPU counts disagree** on an NVIDIA job, clear conflicting AMD settings with `unset ROCR_VISIBLE_DEVICES HIP_VISIBLE_DEVICES`. If the launcher already assigns GPUs per worker, use `export RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES=1` to keep Ray from changing the mapping.
+
+**4.** If **Ray or vLLM hits process or file limits**, check the hard limits with `ulimit -Hu` and `ulimit -Hn` (65,535 and 4,096 on this cluster). Raise the soft limits before Ray starts on each node.
+
+```bash
+ulimit -Su "$(ulimit -Hu)"
+ulimit -Sn "$(ulimit -Hn)"
+```
+
+**5.** To avoid **Triton cache conflicts**, give each job and node its own cache before starting Ray. If an old cache causes errors, move it aside once all jobs using it have stopped.
+
+```bash
+export TRITON_CACHE_DIR="${SLURM_TMPDIR:-/tmp}/triton_cache_${SLURM_JOB_ID}_${SLURM_NODEID}"
+mkdir -p "$TRITON_CACHE_DIR"
+```
+
+**6.** If the topology shows `NV18` but NCCL reports `P2P is disabled between NVLINK connected GPUs`, check **GPU P2P access** in both directions for the affected pair.
+
+**7.** **Stay on one node when memory permits.** On this A100 cluster, 100 Gb/s between nodes meant at most 12.5 GB/s, about 2% of a 500–600 GB/s GPU interconnect. With at most 160 GB of GPU memory per node, 8B PPO was a tight fit. Under heavy communication overhead, estimated throughput fell to 10% of the usual rate.
+
+**8.** For **slow training steps**, check `timing_s/update_actor` and `perf/mfu/actor`. In the example log, the actor update took about 69 seconds and MFU was 2%–3%, compared with a reference range of 30%–50%.
+
+**9.** For **FSDP**, try GPU counts that are powers of two and check that the mini-batch divides evenly across data-parallel ranks. On this cluster, five GPUs ran slower than four, and seven ran about 20% slower than eight.
+
+**10.** On slow links, **use rollout TP = 1** if the model fits. TP = 2 took 2–3 times as long on this cluster. To keep a full policy replica on each GPU, also set the actor shard group size to 1. Replicas still synchronize gradients.
+
+```text
+actor_rollout_ref.rollout.tensor_model_parallel_size=1
+actor_rollout_ref.actor.fsdp_config.fsdp_size=1
+```
+
+**11.** **Increase rollout volume** if the retriever can keep up. Generation skips the backward pass, so try raising `actor_rollout_ref.rollout.n` from 2 or 4 to 8 or 16.
+
+**12.** **Use gradient accumulation.** A larger `train_batch_size` can reduce calls to `update_actor` for a fixed dataset. If GPU memory is tight, reduce the microbatch and defer gradient synchronization until accumulation finishes.
+
+```text
+data.train_batch_size=1024
+actor_rollout_ref.actor.ppo_mini_batch_size=64
+actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=4
+```
+
+<details>
+<summary><strong>13–20. Installing packages on older systems (CentOS 7 and glibc 2.17)</strong></summary>
+
+**13.** If CentOS 7 reports `Installer requires GLIBC >=2.28, but system has 2.17`, use **binary search** on the [Miniconda archive](https://repo.anaconda.com/miniconda/) by release date. The newest working Python 3.10 build found this way was [25.3.1-1 for Linux x86_64](https://repo.anaconda.com/miniconda/Miniconda3-py310_25.3.1-1-Linux-x86_64.sh).
+
+**14.** For **Conda cache conflicts**, use a private directory. Choose `/tmp/$USER/conda_pkgs_temp` for temporary storage or the following path for a persistent cache.
+
+```bash
+export CONDA_PKGS_DIRS="$HOME/tmp/conda_pkgs_temp"
+mkdir -p "$CONDA_PKGS_DIRS"
+```
+
+**15.** If **Conda reports a lock**, wait for all installs to finish. Remove only stale `*.lock` files in your own package cache and its `cache/` subdirectory, then run `conda clean -i`.
+
+**16.** For **`conda-libmamba-solver` errors** caused by compiler conflicts, install GCC and G++ 12.2 in Conda. Unload the conflicting module and remove its startup line from `~/.bashrc`.
+
+```bash
+CONDA_NO_PLUGINS=true CONDA_SOLVER=classic conda install -n base -c conda-forge gcc=12.2.0 gxx=12.2.0
+# module unload compiler/gnu/12.2.0
+source ~/.bashrc
+```
+
+For a `GLIBCXX` error, check the library target with `readlink -f "$HOME/miniconda3/lib/libstdc++.so.6"`. The example below applies only to a personal Miniconda installation with a compatible `libstdc++.so.6.0.34` already present. Back up the old link before changing it.
+
+```bash
+(
+    set -e
+    cd "$HOME/miniconda3/lib"
+    test -O .
+    test -L libstdc++.so.6
+    test -f libstdc++.so.6.0.34
+    backup="libstdc++.so.6.bak.$(date +%s)"
+    test ! -e "$backup" && test ! -L "$backup" || exit 1
+    cp -P libstdc++.so.6 "$backup"
+    ln -sf libstdc++.so.6.0.34 libstdc++.so.6
+    ls -l libstdc++*
+    printf 'Backup: %s\n' "$backup"
+)
+```
+
+**17.** If **pip builds fail with GCC 4.8.5**, load a compatible compiler before installing. Use GCC 12.2 with CUDA 12.1.
+
+```bash
+conda deactivate
+module load compiler/gnu/12.2.0
+module load compiler/cuda/12.1
+conda activate "$CONDA_ENV"
+export CC="$(command -v gcc)"
+export CXX="$(command -v g++)"
+python -m pip install "$PACKAGE"
+```
+
+For environments that support GCC 14.3, you can add the following to your shell startup file.
+
+```bash
+module load compiler/gnu/14.3.0
+export CC="$(command -v gcc)"
+export CXX="$(command -v g++)"
+```
+
+**18.** If a package needs **Rust**, install it with [rustup](https://sh.rustup.rs) and run `source "$HOME/.cargo/env"` in the current shell.
+
+**19.** Use Conda for **pandas 2.3.3 and similar packages** to avoid repeated build failures with pip.
+
+**20.** Use **PEFT 0.17.1** on this setup. Version 0.18 causes errors. If Megatron fails to install, use **FSDP**.
+
+</details>
+
+</details>
+
 
 ## Results
 
@@ -268,7 +388,17 @@ Stay tuned for the arXiv preprint and BibTeX entry!
 
 ## Acknowledgments
 
+### Open-Source Projects
+
 We thank the teams behind [Search-R1](https://github.com/PeterGriffinJin/Search-R1), [GiGPO](https://github.com/langfengQ/verl-agent), and [IGPO](https://github.com/GuoqingWang1/IGPO) for sharing their implementations. Their work helped us develop Q-BIT.
+
+### AI Assistance
+
+We began these experiments in early 2026, when AI tools had limited ability to troubleshoot training infrastructure. Our team handled most setup and debugging manually. We used AI tools at three stages.
+
+- **Environment compatibility and troubleshooting.** Cursor (Auto mode), ChatGPT (GPT-5.2, free tier) and DeepSeek (DeepSeek-V3.2) helped us resolve environment issues.
+- **Code and data anonymization.** We used Codex (GPT-5.5) to help anonymize the code and data.
+- **Repository maintenance.** We used Codex (GPT-6 Sol/Astra) for this round of repository updates and maintenance.
 
 ## License
 

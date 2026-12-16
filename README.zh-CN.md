@@ -44,17 +44,9 @@ Liang Shan\*, Guoqing Wang\*, Wen Wu<sup>✉︎</sup>, Jingqi Huang, Zhuo Wang, 
 
 - **Bug 修复。** 我们修复了 [**verl-agent #252**](https://github.com/langfengQ/verl-agent/issues/252) 中描述的 WebShop 索引问题。此前，即使用 `setup.sh -d all` 下载了全量数据，WebShop 仍只用默认的 1,000 条样本构建索引。我们还修复了其他小问题，包括 Search-R1 检索接口在 `return_scores=false` 时仍尝试解包分数的问题。
 
-- **Qwen3.5 支持。** 在官方 [**Search-R1**](https://github.com/PeterGriffinJin/Search-R1/blob/598e61bd1d36895726d28a8d06b3a15bed19f5d3/train_grpo.sh) 仓库的训练脚本中，列出的 Qwen 系列模型最高为 Qwen2.5。我们在此基础上增加了对 Qwen3.5 的支持。
+- **Qwen3 与 Qwen3.5 支持。** 在官方 [**Search-R1**](https://github.com/PeterGriffinJin/Search-R1/blob/598e61bd1d36895726d28a8d06b3a15bed19f5d3/train_grpo.sh) 仓库的训练脚本中，列出的 Qwen 系列模型最高为 Qwen2.5。我们在此基础上增加了对 Qwen3 与 Qwen3.5 的支持。
 
 - **面向低带宽集群的多机多卡训练优化。** 一些高校集群的节点间通信依赖传统以太网。我们为 Search-R1、verl-agent 等框架开发了环境兼容与分布式训练优化方案。显存允许时，每张 GPU 保留一份完整的策略模型权重，独立生成搜索轨迹（rollout），减少生成阶段的跨卡通信。训练更新时，各副本仍同步梯度。在通信开销占主导的极端情况下，我们估计训练速度有望接近原来的 **10 倍**。
-
-### 开发过程中的 AI 辅助
-
-实验始于 2026 年初。当时 AI 工具处理 infra 问题的能力有限，大部分环境搭建和故障排查由团队成员手动完成。我们在不同阶段使用了以下工具。
-
-- **环境兼容与排障**使用了 Cursor（Auto 模式）、ChatGPT（GPT-5.2，免费版）和 DeepSeek（DeepSeek-V3.2）。
-- **代码与数据匿名化**由 Codex（GPT-5.5）辅助完成。
-- **本次仓库更新与维护**使用了 Codex（GPT-6 Sol/Astra）。
 
 ## 安装与部署
 
@@ -212,21 +204,6 @@ curl -fsS http://127.0.0.1:8000/retrieve \
 | 64 | 77.38 ms | 827.10 | 108.17 ms | 591.66 |
 | 512 | 350.74 ms | 1,459.75 | 427.57 ms | 1,197.46 |
 
-<details>
-<summary>复现检索性能测试</summary>
-
-在 Q-BIT 根目录运行[测速脚本](retriever/benchmark.py)，客户端需安装 Python 和 `requests`。通过 SSH 调用时使用端口 `8000`，在检索机本地运行时将端口改为 `28001`。
-
-```bash
-URL=http://127.0.0.1:8000/retrieve
-python retriever/benchmark.py --url "$URL" --batches 1 64 --warmup 5 --requests 64
-python retriever/benchmark.py --url "$URL" --batches 512 --warmup 3 --requests 24
-```
-
-测速使用 64 个固定英文问题。批量为 512 时，每个请求将这组问题重复八次。实际速度会随网络、查询长度和缓存状态变化。
-
-</details>
-
 ### 3. 训练环境
 
 #### 1. 应用检索 URL
@@ -234,6 +211,149 @@ python retriever/benchmark.py --url "$URL" --batches 512 --warmup 3 --requests 2
 以 [Search-R1 的训练脚本](https://github.com/PeterGriffinJin/Search-R1/blob/598e61bd1d36895726d28a8d06b3a15bed19f5d3/train_grpo.sh#L80-L81) 为例，将 `retriever.url` 设为 `http://127.0.0.1:8000/retrieve`，通过 `retriever.topk` 指定每条查询返回的文档数。
 
 #### 2. 创建训练环境
+
+#### 3. 通过 Slurm 脚本实现调度（可选）
+
+<details>
+<summary><strong>Slurm 作业参考</strong></summary>
+
+单节点和多节点作业分别见 [single-node.slurm](slurm/single-node.slurm) 和 [multi-node.slurm](slurm/multi-node.slurm)。
+
+**查看作业状态和日志**
+
+```bash
+squeue -u "$USER"
+sacct -j "$JOB_ID" --format=JobID,State,ExitCode,Elapsed
+tail -F "slurm-${JOB_ID}.out" "slurm-${JOB_ID}.err"
+```
+
+跑 Search-R1 或 Q-BIT 时，换掉 `# 5. Training` 下的训练命令。用 SSH 转发的话，记得在发起查询的各个节点上[测试检索接口](#从训练机连接检索服务)。
+
+</details>
+
+<details>
+<summary><strong>20 条我们的集群训练经验</strong></summary>
+
+| 项目 | 配置 |
+| --- | --- |
+| 系统环境 | CentOS Linux 7.9.2009，x86_64，Linux 3.10.0-1160.119.1.el7，glibc 2.17 |
+| 系统自带 | GCC 4.8.5，Python 2.7.5 |
+
+1、勤用 `source ~/.bashrc`，**装完东西，记得刷新环境。**
+
+2、复制过来的脚本报错，检查**不可见字符**、Windows 换行符和反斜杠后面的空格。可疑的空格直接删掉重敲。
+
+3、NVIDIA 作业里**卡数对不上**，可以用 `unset ROCR_VISIBLE_DEVICES HIP_VISIBLE_DEVICES` 清掉冲突的 AMD 变量。启动器已经分好卡的话，用 `export RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES=1` 保留原来的分配。
+
+4、**Ray 和 vLLM** 启动时提示线程数或打开文件数超限，用 `ulimit -Hu` 和 `ulimit -Hn` 查看硬上限（这套集群分别为 65535 和 4096）。在各节点启动 Ray 前调高软上限。
+
+```bash
+ulimit -Su "$(ulimit -Hu)"
+ulimit -Sn "$(ulimit -Hn)"
+```
+
+5、**Triton 缓存冲突**，在启动 Ray 前按作业和节点分开建缓存目录。旧缓存报错时，等相关作业结束再把目录移走。
+
+```bash
+export TRITON_CACHE_DIR="${SLURM_TMPDIR:-/tmp}/triton_cache_${SLURM_JOB_ID}_${SLURM_NODEID}"
+mkdir -p "$TRITON_CACHE_DIR"
+```
+
+6、拓扑显示 `NV18`，NCCL 却报 `P2P is disabled between NVLINK connected GPUs`，检查这两张卡的 **GPU P2P 互访**，两个方向都要测。
+
+7、**显存够用尽量在单节点跑。** 这套 A100 集群节点间的 100 Gb/s 换算下来只有 12.5 GB/s，约为高速卡间互联（500–600 GB/s）的 2%。单节点最多 160 GB 总显存，跑 8B 的 PPO 比较勉强。跨节点通讯开销大时，训练速度估计只有平时的 10%。
+
+8、**训练慢**就看日志里的 `timing_s/update_actor` 和 `perf/mfu/actor`。示例里光更新 actor 就用了约 69 秒，MFU 只有 2%–3%，参考范围为 30%–50%。
+
+9、**FSDP** 的卡数尽量取 2 的幂次，注意 mini-batch 能不能被数据并行进程数整除。这套集群上，5 张卡比 4 张慢，7 张卡比 8 张慢了约 20%。
+
+10、通讯延时高时，**rollout 的 TP 能用 1 就用 1**。这套集群上调成 2，耗时反而增加到原来的 2–3 倍。要每卡保留一份完整策略权重，再把 actor 的分片组大小设为 1，更新时同步梯度。
+
+```text
+actor_rollout_ref.rollout.tensor_model_parallel_size=1
+actor_rollout_ref.actor.fsdp_config.fsdp_size=1
+```
+
+11、生成不需要反向传播。检索服务接得住的话，可以**增加生成负载**，把 `actor_rollout_ref.rollout.n` 从 2 或 4 调到 8 或 16。
+
+12、**用梯度累积减少跨节点通讯。** 样本总量不变时，增大 `train_batch_size` 可以少调几次 `update_actor`。单卡放不下就减小 microbatch，累积完再同步梯度。
+
+```text
+data.train_batch_size=1024
+actor_rollout_ref.actor.ppo_mini_batch_size=64
+actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=4
+```
+
+<details>
+<summary><strong>13–20、老系统的环境安装与兼容问题（CentOS 7 / glibc 2.17）</strong></summary>
+
+13、CentOS 7 安装 Miniconda 报 `Installer requires GLIBC >=2.28, but system has 2.17`，可以按发布时间在 [Miniconda 历史版本](https://repo.anaconda.com/miniconda/)里用**二分法**找兼容版本。这样找到的最后一个可用版本是 [Miniconda3-py310_25.3.1-1-Linux-x86_64.sh](https://repo.anaconda.com/miniconda/Miniconda3-py310_25.3.1-1-Linux-x86_64.sh)。
+
+14、**Conda 缓存被占用**，可以把缓存目录设为 `/tmp/$USER/conda_pkgs_temp`。不想被清理就放到自己的 home 下面。
+
+```bash
+export CONDA_PKGS_DIRS="$HOME/tmp/conda_pkgs_temp"
+mkdir -p "$CONDA_PKGS_DIRS"
+```
+
+15、**Conda 一直报 lock**，等安装任务结束后，清掉个人包缓存目录及其 `cache/` 子目录里残留的 `*.lock` 文件，再执行 `conda clean -i`。
+
+16、**`conda-libmamba-solver` 报错**，如果是编译器冲突，可以在 Conda 里装 GCC 和 G++ 12.2，卸载冲突的模块，并去掉 `~/.bashrc` 里自动加载它的那行。
+
+```bash
+CONDA_NO_PLUGINS=true CONDA_SOLVER=classic conda install -n base -c conda-forge gcc=12.2.0 gxx=12.2.0
+# module unload compiler/gnu/12.2.0
+source ~/.bashrc
+```
+
+如果还报 `GLIBCXX`，用 `readlink -f "$HOME/miniconda3/lib/libstdc++.so.6"` 看软链接指向。只在个人 Miniconda 里已有兼容的 `libstdc++.so.6.0.34` 时，备份后再改。
+
+```bash
+(
+    set -e
+    cd "$HOME/miniconda3/lib"
+    test -O .
+    test -L libstdc++.so.6
+    test -f libstdc++.so.6.0.34
+    backup="libstdc++.so.6.bak.$(date +%s)"
+    test ! -e "$backup" && test ! -L "$backup" || exit 1
+    cp -P libstdc++.so.6 "$backup"
+    ln -sf libstdc++.so.6.0.34 libstdc++.so.6
+    ls -l libstdc++*
+    printf 'Backup: %s\n' "$backup"
+)
+```
+
+17、**pip 编译报错**，系统自带的 GCC 4.8.5 可能太老。装包前加载新版 GCC，CUDA 12.1 用 GCC 12.2。
+
+```bash
+conda deactivate
+module load compiler/gnu/12.2.0
+module load compiler/cuda/12.1
+conda activate "$CONDA_ENV"
+export CC="$(command -v gcc)"
+export CXX="$(command -v g++)"
+python -m pip install "$PACKAGE"
+```
+
+支持 GCC 14.3 的环境可以把下面几行写进启动脚本。
+
+```bash
+module load compiler/gnu/14.3.0
+export CC="$(command -v gcc)"
+export CXX="$(command -v g++)"
+```
+
+18、有些包需要 **Rust** 编译，用 [rustup](https://sh.rustup.rs) 安装后执行 `source "$HOME/.cargo/env"` 即可。
+
+19、**pandas 2.3.3 及类似的包**用 pip 安装时容易反复编译失败，请直接用 Conda。
+
+20、这套环境请直接用 **PEFT 0.17.1**，0.18 会报错。Megatron 装不上就用 **FSDP**。
+
+</details>
+
+</details>
+
 
 ## 实验结果
 
@@ -262,7 +382,17 @@ arXiv 预印本和 BibTeX 引用条目将在此发布，敬请期待！
 
 ## 致谢
 
+### 开源项目
+
 感谢 [Search-R1](https://github.com/PeterGriffinJin/Search-R1)、[GiGPO](https://github.com/langfengQ/verl-agent) 和 [IGPO](https://github.com/GuoqingWang1/IGPO) 团队开源各自的实现，为 Q-BIT 的开发提供了帮助。
+
+### AI 辅助
+
+实验始于 2026 年初。当时 AI 工具处理 infra 问题的能力有限，大部分环境搭建和故障排查由团队成员手动完成。我们在不同阶段使用了以下工具。
+
+- **环境兼容与排障**使用了 Cursor（Auto 模式）、ChatGPT（GPT-5.2，免费版）和 DeepSeek（DeepSeek-V3.2）。
+- **代码与数据匿名化**由 Codex（GPT-5.5）辅助完成。
+- **本次仓库更新与维护**使用了 Codex（GPT-6 Sol/Astra）。
 
 ## 许可证
 
